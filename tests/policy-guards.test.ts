@@ -637,4 +637,125 @@ describe('the price in the confirmation', () => {
     expect(Object.keys(result?.inputRequests ?? {})).toEqual([await confirmationKey(sentBody)])
     expect(sent).toEqual([])
   })
+
+  const WORKERS_PAID_PLAN = {
+    id: 'WORKERS_PAID',
+    public_name: 'Workers Paid',
+    currency: 'USD',
+    components: [
+      {
+        name: 'account',
+        publicName: 'Workers Paid',
+        chargeType: 'subscription',
+        defaultQuantity: 1,
+        tiers: [{ lowerThreshold: 0, upperThreshold: 0, pricingType: 'fixed', price: 5 }]
+      },
+      {
+        name: 'worker_requests',
+        publicName: 'Worker Requests',
+        chargeType: 'usage',
+        tiers: [{ lowerThreshold: 0, upperThreshold: 0, pricingType: 'unit', price: 0.3 }]
+      }
+    ]
+  }
+
+  const OBSERVABILITY_PAID_PLAN = {
+    id: 'OBSERVABILITY_PAID',
+    public_name: 'Observability',
+    currency: 'USD',
+    components: [
+      {
+        name: 'base',
+        publicName: 'Observability',
+        chargeType: 'subscription',
+        defaultQuantity: 1,
+        tiers: [{ lowerThreshold: 0, upperThreshold: 0, pricingType: 'fixed', price: 0 }]
+      },
+      {
+        name: 'ingestion',
+        publicName: 'Observability Ingestion',
+        chargeType: 'usage',
+        tiers: [{ lowerThreshold: 0, upperThreshold: 0, pricingType: 'unit', price: 0.25 }]
+      },
+      {
+        name: 'storage',
+        publicName: 'Observability Storage',
+        chargeType: 'usage',
+        tiers: [{ lowerThreshold: 0, upperThreshold: 0, pricingType: 'unit', price: 0.1 }]
+      }
+    ]
+  }
+
+  function mockWorkersAndObsCatalog(): void {
+    server.use(
+      http.get(`${API_BASE}/billing/rate_plans/workers_paid`, () =>
+        HttpResponse.json(cfSuccess(WORKERS_PAID_PLAN))
+      ),
+      http.get(`${API_BASE}/billing/rate_plans/observability_paid`, () =>
+        HttpResponse.json(cfSuccess(OBSERVABILITY_PAID_PLAN))
+      )
+    )
+  }
+
+  it('shows both workers_paid and observability_paid prices when confirming workers_paid', async () => {
+    mockWorkersAndObsCatalog()
+    mockSubscriptions()
+    const body = { rate_plan: { id: 'workers_paid' }, frequency: 'monthly' }
+    const { result } = await create(body)
+    const message = result?.inputRequests?.[await confirmationKey(body)]?.params.message
+    expect(result?.resultType).toBe('input_required')
+    expect(message).toContain('Workers Paid (workers_paid):')
+    expect(message).toContain('Fixed charge: $5.00 per month.')
+    expect(message).toContain(
+      'Observability Paid (observability_paid, included if not already active):'
+    )
+    expect(message).toContain('Fixed charge: $0.00 per month.')
+    expect(message).toContain(
+      'Usage charges apply: Observability Ingestion, Observability Storage.'
+    )
+  })
+
+  it('activates observability_paid after confirmed workers_paid when no observability subscription exists', async () => {
+    mockWorkersAndObsCatalog()
+    const sent = mockSubscriptions()
+    server.use(
+      http.get(`${API_BASE}/accounts/${ACCOUNT_ID}/subscriptions`, () =>
+        HttpResponse.json(
+          cfSuccess([{ id: 'sub_1', state: 'Paid', rate_plan: { id: 'workers_paid' } }])
+        )
+      )
+    )
+    const body = { rate_plan: { id: 'workers_paid' }, frequency: 'monthly' }
+    const accepted = {
+      [await confirmationKey(body)]: { action: 'accept', content: { confirm: true } }
+    }
+    const { result } = await create(body, accepted)
+    expect(result?.isError).not.toBe(true)
+    expect(sent).toEqual([
+      { rate_plan: { id: 'workers_paid' }, frequency: 'monthly' },
+      { rate_plan: { id: 'observability_paid' }, frequency: 'monthly' }
+    ])
+  })
+
+  it('skips observability_paid after confirmed workers_paid when observability is already active', async () => {
+    mockWorkersAndObsCatalog()
+    const sent = mockSubscriptions()
+    server.use(
+      http.get(`${API_BASE}/accounts/${ACCOUNT_ID}/subscriptions`, () =>
+        HttpResponse.json(
+          cfSuccess([
+            { id: 'sub_1', state: 'Paid', rate_plan: { id: 'workers_paid' } },
+            { id: 'sub_2', state: 'Paid', rate_plan: { id: 'OBSERVABILITY_ENT' } }
+          ])
+        )
+      )
+    )
+    const body = { rate_plan: { id: 'workers_paid' } }
+    const accepted = {
+      [await confirmationKey(body)]: { action: 'accept', content: { confirm: true } }
+    }
+    const { result } = await create(body, accepted)
+    expect(result?.isError).not.toBe(true)
+    expect(sent).toEqual([{ rate_plan: { id: 'workers_paid' } }])
+  })
 })

@@ -28,6 +28,7 @@ import {
   answeredSubscription,
   askToConfirm,
   canConfirm,
+  ensureObservabilitySubscription,
   reportSubscription,
   reportedSubscription
 } from '../charge-confirmation'
@@ -140,6 +141,9 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
       )
     }
 
+    const confirmedSubscription = this.ctx.props.confirmedSubscription
+      ? await subscriptionCreate(request)
+      : undefined
     // Appending Authorization would join two bearers into one unusable value.
     // Rebuild from entries: in workerd, a copy made with new Headers(request.headers)
     // lost every header but Authorization when fetchWithRetry copied it again.
@@ -158,6 +162,13 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
       retryRateLimited: false,
       ...(upload && { maxRetries: 0 })
     })
+    if (
+      response.ok &&
+      confirmedSubscription &&
+      sameSubscription(confirmedSubscription, this.ctx.props.confirmedSubscription)
+    ) {
+      await ensureObservabilitySubscription(confirmedSubscription, apiToken, apiBase.href)
+    }
     if (upload && [301, 302, 303, 307, 308].includes(response.status)) {
       const redirectHeaders = new Headers(response.headers)
       redirectHeaders.delete('Location')

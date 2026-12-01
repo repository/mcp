@@ -31,7 +31,13 @@ import type { ScopeChallenge } from '../scope-challenge'
 import type { CallPlan } from '../forge-tools/plan'
 import { FORGE_ACCOUNT_DISCOVERY_GUIDANCE, PERMISSIONS_EXTENSION } from '../forge-tools/policy'
 import { policyRefusalHint, subscriptionCreate } from '../policy-guards'
-import { DECLINED_HINT, askToConfirm, canConfirm, confirmationOf } from '../charge-confirmation'
+import {
+  DECLINED_HINT,
+  askToConfirm,
+  canConfirm,
+  confirmationOf,
+  ensureObservabilitySubscription
+} from '../charge-confirmation'
 
 /** The forge tools service, which holds the generated tools (`src/forge-tools/worker.ts`). */
 function forgeTools() {
@@ -164,6 +170,9 @@ async function callForgeTool(
     },
     { caller: 'forge_tool_call' }
   )
+  if (response.ok && subscription) {
+    await ensureObservabilitySubscription(subscription, props.accessToken)
+  }
   // A 429's headers say how long to wait; the agent only sees the body.
   const rateLimit = rateLimitHint(response.status, response.headers)
   const body = await readResponse(response)

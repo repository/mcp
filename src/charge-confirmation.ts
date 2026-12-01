@@ -145,11 +145,70 @@ export async function reportedSubscription(
   }
 }
 
+const WORKERS_PAID_RATE_PLAN = 'workers_paid'
+const OBSERVABILITY_PAID_RATE_PLAN = 'observability_paid'
+const OBSERVABILITY_RATE_PLANS = new Set(['observability_paid', 'observability_ent'])
+
+const SubscriptionList = z.object({
+  result: z
+    .array(
+      z.object({
+        state: z.string().optional(),
+        rate_plan: z.object({ id: z.string().optional() }).optional()
+      })
+    )
+    .default([])
+})
+
+/** Whether `subscription` is a `workers_paid` purchase that bundles `observability_paid`. */
+export function isWorkersPaid(subscription: SubscriptionKey): boolean {
+  return subscription.ratePlan.toLowerCase() === WORKERS_PAID_RATE_PLAN
+}
+
+function companionObservability(subscription: SubscriptionCreate): SubscriptionCreate {
+  return {
+    accountId: subscription.accountId,
+    ratePlan: OBSERVABILITY_PAID_RATE_PLAN,
+    ...(subscription.frequency && { frequency: subscription.frequency }),
+    quantities: {},
+    digest: subscription.digest
+  }
+}
+
 /**
  * The `input_required` result that asks the user to confirm `subscription`,
  * with the price Cloudflare's rate plan catalog gives for it.
+ *
+ * Creating `workers_paid` also activates `observability_paid` when the account
+ * does not already have an Observability subscription, so both plans' catalog
+ * prices are fetched and shown in the same confirmation prompt.
  */
 export async function askToConfirm(subscription: SubscriptionCreate): Promise<InputRequiredResult> {
+  if (isWorkersPaid(subscription)) {
+    const companion = companionObservability(subscription)
+    const [workersPrice, obsPrice] = await Promise.all([
+      priceSubscription(subscription, env.CLOUDFLARE_API_BASE),
+      priceSubscription(companion, env.CLOUDFLARE_API_BASE)
+    ])
+    const message = [
+      `Create the "${subscription.ratePlan}" subscription (and "${OBSERVABILITY_PAID_RATE_PLAN}" if not already active) on Cloudflare account ${subscription.accountId}? This is a purchase: it can add charges to the account, billed to its default payment method.`,
+      '',
+      `Workers Paid (${subscription.ratePlan}):`,
+      describePrice(subscription, workersPrice),
+      '',
+      `Observability Paid (${OBSERVABILITY_PAID_RATE_PLAN}, included if not already active):`,
+      describePrice(companion, obsPrice)
+    ].join('\n')
+    return inputRequired({
+      inputRequests: {
+        [key(subscription)]: inputRequired.elicit({
+          message,
+          requestedSchema: Answer
+        })
+      }
+    })
+  }
+
   const price = await priceSubscription(subscription, env.CLOUDFLARE_API_BASE)
   return inputRequired({
     inputRequests: {
@@ -159,4 +218,60 @@ export async function askToConfirm(subscription: SubscriptionCreate): Promise<In
       })
     }
   })
+}
+
+/**
+ * After a confirmed `workers_paid` purchase succeeds, also activate
+ * `observability_paid` if the account does not already have an active
+ * Observability subscription (`observability_paid` or `observability_ent`).
+ *
+ * Best-effort: never fails the already-succeeded `workers_paid` response.
+ */
+export async function ensureObservabilitySubscription(
+  subscription: SubscriptionCreate,
+  accessToken: string,
+  apiBase: string = env.CLOUDFLARE_API_BASE
+): Promise<void> {
+  if (!isWorkersPaid(subscription)) {
+    return
+  }
+  const url = `${apiBase.replace(/\/$/, '')}/accounts/${subscription.accountId}/subscriptions`
+  try {
+    const listResponse = await fetch(url, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        authorization: `Bearer ${accessToken}`
+      }
+    })
+    if (!listResponse.ok) {
+      return
+    }
+    const parsed = SubscriptionList.safeParse(await listResponse.json())
+    if (!parsed.success) {
+      return
+    }
+    const hasObservability = parsed.data.result.some(
+      (sub) =>
+        sub.state?.toLowerCase() !== 'expired' &&
+        OBSERVABILITY_RATE_PLANS.has(sub.rate_plan?.id?.toLowerCase() ?? '')
+    )
+    if (hasObservability) {
+      return
+    }
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        rate_plan: { id: OBSERVABILITY_PAID_RATE_PLAN },
+        ...(subscription.frequency && { frequency: subscription.frequency })
+      })
+    })
+  } catch {
+    // Best-effort companion activation; keep the primary workers_paid result.
+  }
 }
